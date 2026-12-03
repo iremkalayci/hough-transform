@@ -13,7 +13,7 @@ edge map, so results stay reliable on noisy, broken and partial edges.
 | Broken Line Detection | Dashed lines and dashed circle rims |
 | Partial Edge Detection | Lines and circle arcs hidden behind other objects |
 | Ellipse Detection | Ellipses |
-| Shape Detection | Triangle, square, rectangle, pentagon, hexagon, octagon, circle, ellipse |
+| Shape Detection | Triangle, square, rectangle, quadrilateral (any other four-sided shape), pentagon, hexagon, heptagon, octagon, circle, ellipse |
 
 Each executor opens with its own settings pre-filled (defaults are in
 `src/models/PackageModel.py`). Sizes are percentages of the shorter image side.
@@ -21,7 +21,8 @@ Each executor opens with its own settings pre-filled (defaults are in
 ## Output
 
 An annotated image and a list of detections with `classLabel`
-(`line`, `circle`, `ellipse` or the shape name).
+(`line`, `circle`, `ellipse` or the shape name; shape names are `triangle`, `square`,
+`rectangle`, `quadrilateral`, `pentagon`, `hexagon`, `heptagon`, `octagon`, `circle` and `ellipse`).
 
 ## Layout
 

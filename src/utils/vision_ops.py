@@ -290,6 +290,38 @@ class EdgeData:
         self.uy = (gys / norm).astype(np.float32)
         self._nearest = None
         self._lsd_mask = None
+        self._stroke = None
+        self._grid = None
+
+    def edges_near(self, x, y, reach):
+        """Indices of the edge pixels within ``reach`` of ``(x, y)`` (grid lookup, no full scan)."""
+        cell = max(1.0, float(reach))
+        if self._grid is None or self._grid[0] != cell:
+            key = (self.ys // cell).astype(np.int64) * 100003 + (self.xs // cell).astype(np.int64)
+            order = np.argsort(key, kind="stable")
+            self._grid = (cell, order, key[order])
+        _, order, keys = self._grid
+        gx, gy = int(x // cell), int(y // cell)
+        parts = []
+        for row in (gy - 1, gy, gy + 1):
+            for col in (gx - 1, gx, gx + 1):
+                if col < 0 or row < 0:
+                    continue
+                k = row * 100003 + col
+                lo, hi = np.searchsorted(keys, k, "left"), np.searchsorted(keys, k, "right")
+                if hi > lo:
+                    parts.append(order[lo:hi])
+        if not parts:
+            return np.empty(0, dtype=np.int64)
+        index = np.concatenate(parts)
+        close = (self.xs[index] - x) ** 2 + (self.ys[index] - y) ** 2 <= reach * reach
+        return index[close]
+
+    def stroke_width(self):
+        """Typical stroke width of the drawing (cached; 0 when there are no strokes)."""
+        if self._stroke is None:
+            self._stroke = _stroke_width(self)
+        return self._stroke
 
     def lsd_mask(self):
         """Mask of segments accepted by LSD, whose a-contrario test controls false alarms."""
@@ -398,10 +430,10 @@ def prepare_edges(gray, strong_denoise=False, equalize=True, sensitivity=100.0,
     edges = cv2.Canny(work, low, high)
     # Dense edge maps mean texture, not structure: raise the threshold until the
     # edge density is plausible so texture cannot drown out real geometry.
-    for _ in range(6):
+    for _ in range(20):
         if np.count_nonzero(edges) <= 0.06 * edges.size:
             break
-        high *= 1.35
+        high *= 1.25
         low = 0.4 * high
         edges = cv2.Canny(work, low, high)
     # Faint edges next to very strong ones (a pale panel on a pale page next to
@@ -428,9 +460,11 @@ def _supported_samples(ed, sx, sy, normal_x, normal_y, tol=1.6, min_cos=0.82):
     Returns ``(inside, supported)`` boolean arrays.
     """
     dist, labels = ed.nearest()
-    px = np.rint(sx).astype(np.int64)
-    py = np.rint(sy).astype(np.int64)
-    inside = (px >= 0) & (px < ed.width) & (py >= 0) & (py < ed.height)
+    # a degenerate fit can leave NaN or infinite samples; they are simply not on any edge
+    finite = np.isfinite(sx) & np.isfinite(sy)
+    px = np.rint(np.where(finite, sx, -1.0)).astype(np.int64)
+    py = np.rint(np.where(finite, sy, -1.0)).astype(np.int64)
+    inside = finite & (px >= 0) & (px < ed.width) & (py >= 0) & (py < ed.height)
     supported = np.zeros(len(sx), dtype=bool)
     if not inside.any() or ed.count == 0:
         return inside, supported
@@ -560,6 +594,129 @@ def _stroke_width(ed):
     return float(min(2.0 * np.median(dist[ridge]), 0.03 * ed.dimension))
 
 
+def _merge_stroke_edges(ed, lines, max_separation):
+    """Replace the two edges of one stroke or strip by its centre line.
+
+    Two parallel lines that overlap along their length and lie close together
+    are the two sides of a bar when their edges have opposite polarity (dark to
+    light on one, light to dark on the other). Same-polarity parallel lines are
+    separate steps and are left alone.
+    """
+    lines = np.asarray(lines, dtype=np.float64).reshape(-1, 4)
+    if len(lines) < 2:
+        return lines
+    items = [tuple(seg) for seg in lines]
+
+    def frame(line):
+        x1, y1, x2, y2 = line
+        length = math.hypot(x2 - x1, y2 - y1) + _EPS
+        ux, uy = (x2 - x1) / length, (y2 - y1) / length
+        return ux, uy, -uy, ux, length
+
+    def polarity(line):
+        ux, uy, nx, ny, length = frame(line)
+        along = (ed.xs - line[0]) * ux + (ed.ys - line[1]) * uy
+        across = (ed.xs - line[0]) * nx + (ed.ys - line[1]) * ny
+        near = (along >= 0) & (along <= length) & (np.abs(across) <= 3.0)
+        if int(near.sum()) < 8:
+            return 0.0
+        return float(np.mean(ed.ux[near] * nx + ed.uy[near] * ny))
+
+    changed = True
+    while changed and len(items) > 1:
+        changed = False
+        sign = [polarity(seg) for seg in items]
+        best = None
+        for i in range(len(items)):
+            ux, uy, nx, ny, length_i = frame(items[i])
+            for j in range(i + 1, len(items)):
+                if sign[i] * sign[j] >= -0.09:      # need opposite polarity, clearly
+                    continue
+                a = items[j]
+                _, _, _, _, length_j = frame(a)
+                if abs((a[2] - a[0]) * ux + (a[3] - a[1]) * uy) < 0.985 * length_j:
+                    continue                          # not parallel (within ~10 degrees)
+                off = [(a[0] - items[i][0]) * nx + (a[1] - items[i][1]) * ny,
+                       (a[2] - items[i][0]) * nx + (a[3] - items[i][1]) * ny]
+                separation = abs(0.5 * (off[0] + off[1]))
+                if not (2.5 <= separation <= max_separation) or abs(off[0] - off[1]) > 0.35 * separation + 3.0:
+                    continue
+                span_i = (0.0, length_i)
+                t = [(a[0] - items[i][0]) * ux + (a[1] - items[i][1]) * uy,
+                     (a[2] - items[i][0]) * ux + (a[3] - items[i][1]) * uy]
+                overlap = min(span_i[1], max(t)) - max(span_i[0], min(t))
+                if overlap < 0.6 * min(length_i, length_j):
+                    continue
+                if best is None or separation < best[0]:
+                    best = (separation, i, j, ux, uy, nx, ny, off, t, length_i)
+        if best is not None:
+            _, i, j, ux, uy, nx, ny, off, t, length_i = best
+            x0, y0 = items[i][0], items[i][1]
+            lo, hi = min(0.0, min(t)), max(length_i, max(t))
+            centre = 0.25 * (off[0] + off[1])
+            merged = (x0 + ux * lo + nx * centre, y0 + uy * lo + ny * centre,
+                      x0 + ux * hi + nx * centre, y0 + uy * hi + ny * centre)
+            items = [item for k, item in enumerate(items) if k not in (i, j)] + [merged]
+            changed = True
+    return np.asarray(items, dtype=np.float64).reshape(-1, 4)
+
+
+def _side_level(ed, p, direction, along, offset, width):
+    """Median brightness of the band beside the line between two distances along it."""
+    vx, vy = direction
+    nx, ny = -vy, vx
+    start, end = along
+    steps = max(int(abs(end - start)), 2)
+    ts = np.linspace(start, end, steps)[:, None]
+    ds = np.linspace(offset, offset + width, 5)[None, :]
+    xs = np.rint(p[0] + vx * ts + nx * ds).astype(int)
+    ys = np.rint(p[1] + vy * ts + ny * ds).astype(int)
+    ok = (xs >= 0) & (xs < ed.width) & (ys >= 0) & (ys < ed.height)
+    if ok.sum() < 8:
+        return None
+    return float(np.median(ed.smooth[ys[ok], xs[ok]]))
+
+
+def _gap_is_occluded(ed, p, q, direction, stroke):
+    """Is the empty stretch between two pieces of a line hidden behind something?
+
+    Whatever hides a line either has an outline that crosses the line at both
+    ends of the hidden stretch (on both sides of it), or at least changes what
+    lies beside the line: the colour next to the stretch differs from the colour
+    next to the visible pieces. Plain background shows neither, so a line is not
+    continued through it.
+    """
+    vx, vy = direction
+    nx, ny = -vy, vx
+    d = ed.dimension
+    reach = max(8.0, 0.012 * d, 3.0 * stroke)
+    side = 0.5 * stroke + 3.0
+    crossed = True
+    for ex, ey in (p, q):
+        near = ed.edges_near(ex, ey, reach)
+        crossing = near[np.abs(ed.ux[near] * nx + ed.uy[near] * ny) < 0.85]
+        offset = (ed.xs[crossing] - ex) * nx + (ed.ys[crossing] - ey) * ny
+        if (offset > side).sum() < 4 or (offset < -side).sum() < 4:
+            crossed = False
+            break
+    if crossed:
+        return True
+    # a faint cover leaves no outline: compare the colour beside the stretch with
+    # the colour beside the pieces on either side of it
+    length = math.hypot(q[0] - p[0], q[1] - p[1])
+    reference = min(max(0.08 * d, 20.0), length)
+    width = max(6.0, 0.01 * d)
+    delta = max(5.0, 1.5 * ed.sigma)
+    for sign in (1.0, -1.0):
+        inside = _side_level(ed, p, direction, (0.2 * length, 0.8 * length), sign * side, sign * width)
+        before = _side_level(ed, p, direction, (-reference, 0.0), sign * side, sign * width)
+        after = _side_level(ed, p, direction, (length, length + reference), sign * side, sign * width)
+        levels = [v for v in (before, after) if v is not None]
+        if inside is not None and levels and abs(inside - float(np.mean(levels))) >= delta:
+            return True
+    return False
+
+
 def detect_lines(ed, broken=False, cfg=None):
     """Detect straight lines.
 
@@ -586,6 +743,11 @@ def detect_lines(ed, broken=False, cfg=None):
     else:
         min_duty = 0.75
         vote_threshold = max(18, int(0.06 * d))
+    max_angle_dev = _get(cfg, "max_angle_dev_deg", 90.0)
+    occluded_only = bool(_get(cfg, "occluded_gaps_only", 0.0))
+    small_gap = max(3.0 * stroke, 0.015 * d, 8.0)
+    # A stretch that something hides may be longer than an ordinary gap.
+    hidden_gap = max(max_gap, _get(cfg, "occluded_max_gap_pct", 0.0) / 100.0 * d)
     dash_gap = 3.5
     min_dash = 4.0
     lsd = ed.lsd_mask()
@@ -632,8 +794,16 @@ def detect_lines(ed, broken=False, cfg=None):
         # Chains: dashes separated by no more than ``max_gap``.
         chain = [dashes[0]]
         chains = []
+        t0 = x0 * vx + y0 * vy
         for dash in dashes[1:]:
-            if dash[0] - chain[-1][1] <= max_gap:
+            gap = dash[0] - chain[-1][1]
+            bridge = gap <= (hidden_gap if occluded_only else max_gap)
+            if bridge and occluded_only and gap > small_gap:
+                # a long stretch may only be skipped if something hides it
+                p_end = (x0 + (chain[-1][1] - t0) * vx, y0 + (chain[-1][1] - t0) * vy)
+                q_start = (x0 + (dash[0] - t0) * vx, y0 + (dash[0] - t0) * vy)
+                bridge = _gap_is_occluded(ed, p_end, q_start, (vx, vy), stroke)
+            if bridge:
                 chain.append(dash)
             else:
                 chains.append(chain)
@@ -648,6 +818,12 @@ def detect_lines(ed, broken=False, cfg=None):
             covered = sum(item[1] - item[0] for item in chain)
             if covered / span < min_duty:
                 continue
+            if max_angle_dev < 90.0:
+                chain_pixels = index[chain[0][2]:chain[-1][3] + 1]
+                deviation = np.degrees(np.arccos(np.clip(
+                    np.abs(ed.ux[chain_pixels] * c + ed.uy[chain_pixels] * s), 0.0, 1.0)))
+                if float(np.median(deviation)) > max_angle_dev:
+                    continue
             t0 = x0 * vx + y0 * vy
             p1 = (x0 + (start - t0) * vx, y0 + (start - t0) * vy)
             p2 = (x0 + (end - t0) * vx, y0 + (end - t0) * vy)
@@ -665,10 +841,14 @@ def detect_lines(ed, broken=False, cfg=None):
         return np.empty((0, 4), dtype=np.int32)
     merged = merge_segments(
         np.asarray(segments, dtype=np.float64),
-        max_gap=max_gap if broken else max(max_gap, 0.0),
+        # when only hidden stretches may be skipped, the chains already decided that;
+        # do not let the final merge close plain gaps again
+        max_gap=(min(max_gap, small_gap) if occluded_only else max_gap) if broken else max(max_gap, 0.0),
         # both edges of a thick stroke are one line: merge across its thickness
         merge_distance=max(3.0, (0.025 if broken else 0.012) * d, 1.3 * stroke),
     )
+    # a strip (road marking, tape, bar) is one line, however wide it is drawn
+    merged = _merge_stroke_edges(ed, merged, max(0.035 * d, 2.2 * stroke))
     merged = merged[:max_lines]
     merged[:, (0, 2)] = np.clip(merged[:, (0, 2)], 0, ed.width - 1)
     merged[:, (1, 3)] = np.clip(merged[:, (1, 3)], 0, ed.height - 1)
@@ -694,12 +874,30 @@ def _find_dashes(ed, cfg=None):
     sensitivity = max(5.0, _get(cfg, "edge_sensitivity_pct", 100.0)) / 100.0
     strong = float(np.percentile(diff, 99.5))
     threshold = max(18.0, 6.0 * ed.sigma, 0.35 * strong) / sensitivity
-    mask = (diff > threshold).astype(np.uint8) * 255
-    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-    dashes = []
-    if hierarchy is None:
-        return dashes
     min_area = max(8.0, (0.004 * d) ** 2)
+    dashes = []
+    # Texture breaks into hundreds of small blobs. Real dashes are few and clearly
+    # stronger than their surroundings, so when there are too many blobs only the
+    # strongest ones are kept (the threshold is raised until the count is sane).
+    for _attempt in range(8):
+        mask = (diff > threshold).astype(np.uint8) * 255
+        contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hierarchy is None:
+            return []
+        dashes = _blobs_to_dashes(contours, hierarchy, d, min_area)
+        if len(dashes) <= _MAX_DASHES:
+            break
+        threshold *= 1.35
+    if len(dashes) > _MAX_DASHES:
+        return []
+    return dashes
+
+
+_MAX_DASHES = 450
+
+
+def _blobs_to_dashes(contours, hierarchy, d, min_area):
+    dashes = []
     for i, contour in enumerate(contours):
         if hierarchy[0][i][3] != -1 or hierarchy[0][i][2] != -1:
             continue  # holes, and rings (a closed outline is not a dash)
@@ -855,7 +1053,7 @@ def detect_dashed(ed, cfg=None):
             ccx, ccy, r = fit
             radius = np.hypot(cx - ccx, cy - ccy)
             tangent = np.arctan2(cy - ccy, cx - ccx) + math.pi / 2.0
-            inside = free & (np.abs(radius - r) <= max(3.0, 0.04 * r))
+            inside = free & (np.abs(radius - r) <= min(10.0, max(3.0, 0.04 * r)))
             inside &= ~elongated | (np.array([_axis_gap(t, a2) for t, a2 in zip(tangent, theta)]) <= math.radians(20))
             members = int(inside.sum())
             if members > best:
@@ -872,7 +1070,21 @@ def detect_dashed(ed, cfg=None):
         angles = np.sort(np.mod(np.arctan2(cy[index] - refined[1], cx[index] - refined[0]), 2 * math.pi))
         gaps = np.diff(np.concatenate((angles, [angles[0] + 2 * math.pi])))
         if 1.0 - float(gaps.max()) / (2 * math.pi) >= min_cover or float(gaps.max()) < math.pi:
-            circles.append(refined)
+            # The dashes of a real dashed circle are alike and fill a fair share of
+            # the rim, and the rim has far more edge evidence than nearby rings.
+            # Random blobs in texture meet neither.
+            lengths = length[index]
+            alike = float(np.std(lengths)) <= 0.7 * float(np.mean(lengths))
+            # ... and are spaced alike: the gaps between neighbouring dashes (the
+            # one open stretch of an arc aside) do not wander
+            spaced = np.sort(gaps)[:-1] if gaps.max() >= 1.5 * float(np.median(gaps)) else gaps
+            alike &= len(spaced) < 4 or float(np.std(spaced)) <= 0.8 * float(np.mean(spaced))
+            filled = float(np.sum(np.maximum(lengths, width[index]))) >= 0.15 * 2 * math.pi * refined[2]
+            tol = max(1.6, 0.6 * ed.stroke_width() + 1.5)
+            arc_cov = _arc_stats(ed, refined[0], refined[1], refined[2], tolerance=tol)[1]
+            if alike and filled and _stands_out_from_rings(ed, refined[0], refined[1], refined[2],
+                                                           arc_cov, tolerance=tol):
+                circles.append(refined)
         free[index] = False
 
     if circles and lines:
@@ -912,7 +1124,6 @@ def _gradient_vote_candidates(ed, r_min, r_max, limit=80):
     """
     if ed.count < 30:
         return []
-    d = ed.dimension
     scale = 2.0
     r_min, r_max = max(2.0, float(r_min)), 1.2 * float(r_max)
     h, w = int(ed.height / scale) + 2, int(ed.width / scale) + 2
@@ -954,6 +1165,11 @@ def _gradient_vote_candidates(ed, r_min, r_max, limit=80):
     return found
 
 
+# The classic pass proposes hundreds of chance circles (and takes seconds) on frames
+# with a dense edge map; the other voting passes cover those frames.
+_CLASSIC_MAX_DENSITY = 0.02
+
+
 def _circle_candidates(ed, min_r, max_r, fast=False):
     d = ed.dimension
     min_r, max_r = max(2, int(min_r)), int(max_r)
@@ -965,15 +1181,22 @@ def _circle_candidates(ed, min_r, max_r, fast=False):
         (cv2.HOUGH_GRADIENT_ALT, dict(dp=1.5, param1=300, param2=0.65)),
         (cv2.HOUGH_GRADIENT, dict(dp=1.0, param1=max(40.0, ed.high * 2.0), param2=16)),
     )
-    for method, kw in (runs[:2] if fast else runs[:2]):
+    # OpenCV's voting passes are slow on large frames, so they run on a half-size
+    # copy; refinement on the full-size edge map restores precision.
+    shrink = 0.5 if d >= 640 else 1.0
+    scaled = smooth if shrink == 1.0 else cv2.resize(smooth, None, fx=shrink, fy=shrink,
+                                                     interpolation=cv2.INTER_AREA)
+    for method, kw in runs[:2]:
         try:
-            out = cv2.HoughCircles(smooth, method, minDist=min_dist, minRadius=min_r,
-                                   maxRadius=max_r, **kw)
+            out = cv2.HoughCircles(scaled, method, minDist=max(3.0, min_dist * shrink),
+                                   minRadius=max(1, int(min_r * shrink)),
+                                   maxRadius=max(2, int(max_r * shrink)), **kw)
         except cv2.error:
             out = None
         if out is not None:
-            found.extend((float(x), float(y), float(r)) for x, y, r in out.reshape(-1, 3)[:150])
-    if not fast:
+            found.extend((float(x) / shrink, float(y) / shrink, float(r) / shrink)
+                         for x, y, r in out.reshape(-1, 3)[:150])
+    if not fast and ed.count <= _CLASSIC_MAX_DENSITY * ed.edges.size:
         # The classic voting pass is slow on large noisy images (it runs its own
         # Canny), so it works on a half-size copy; refinement restores precision.
         method, kw = runs[2]
@@ -990,12 +1213,13 @@ def _circle_candidates(ed, min_r, max_r, fast=False):
     return found
 
 
-def _arc_stats(ed, cx, cy, r, samples=240):
+def _arc_stats(ed, cx, cy, r, samples=240, tolerance=None):
     angles = np.linspace(0.0, 2 * math.pi, samples, endpoint=False)
     nx, ny = np.cos(angles), np.sin(angles)
     # Outlines drawn with a thick stroke have edges on both sides of the circle:
     # allow about half a stroke width (grows with the radius, capped).
-    tolerance = min(6.0, max(1.6, 0.045 * r))
+    if tolerance is None:
+        tolerance = min(6.0, max(1.6, 0.045 * r))
     inside, supported = _supported_samples(ed, cx + r * nx, cy + r * ny, nx, ny,
                                            tol=tolerance, min_cos=0.94)
     visible = int(inside.sum())
@@ -1018,13 +1242,29 @@ def _arc_stats(ed, cx, cy, r, samples=240):
     return ratio, coverage, min(best, samples) / samples
 
 
+def _stands_out_from_rings(ed, cx, cy, r, own_coverage, factor=2.0, floor=0.12, tolerance=None):
+    """A real circle has far more edge evidence on its own rim than on rings of
+    slightly different radius around the same centre. In texture every ring has
+    about as much evidence as any other, so a "circle" there is chance."""
+    step = max(8.0, 0.12 * r, 2.0 * ed.stroke_width() + 2.0)
+    rings = []
+    for offset in (-2.0 * step, -step, step, 2.0 * step):
+        rr = r + offset
+        if rr >= 3.0:
+            rings.append(_arc_stats(ed, cx, cy, rr, samples=120, tolerance=tolerance)[1])
+    if not rings:
+        return True
+    # median, not mean: one ring may coincide with a neighbouring real circle
+    return own_coverage >= max(floor, factor * float(np.median(rings)))
+
+
 def detect_circles(ed, mode="full", cfg=None, fast=False):
     """Circles via Hough voting, then verified on the edge map.
 
     mode: ``full`` (closed circles), ``broken`` (dashed rims) or ``partial``
     (arcs; occluded or cut by the frame).
     """
-    support_default = {"full": 60.0, "broken": 40.0, "partial": 15.0}[mode]
+    support_default = {"full": 60.0, "broken": 40.0, "partial": 35.0}[mode]
     coverage_default = {"full": 55.0, "broken": 35.0, "partial": 25.0}[mode]
     ratio = _get(cfg, "min_support_pct", support_default) / 100.0
     coverage = _get(cfg, "min_arc_coverage_pct", coverage_default) / 100.0
@@ -1040,12 +1280,24 @@ def detect_circles(ed, mode="full", cfg=None, fast=False):
         if fit is None:
             continue
         cx, cy, r = fit
-        if not (min_r <= r <= max_r * (1.6 if mode == "partial" else 1.0)):
+        # No circle, however much of it is visible, may be wider than the frame:
+        # giant arcs that cut across the picture are texture, not objects.
+        if not (min_r <= r <= max_r):
             continue
         ratio, coverage, arc = _arc_stats(ed, cx, cy, r)
         if ratio < limits["ratio"] or coverage < limits["coverage"] or arc < limits["arc"]:
             continue
         if coverage * 240 < limits["min_px"]:
+            continue
+        if mode == "partial":
+            # An arc is only believable if it is long in absolute terms and its rim
+            # has no equal on neighbouring rings: a short, weakly supported arc in
+            # texture is chance, a real arc stands out by a large factor.
+            if coverage * 2 * math.pi * r < 0.08 * d:
+                continue
+            if not _stands_out_from_rings(ed, cx, cy, r, coverage, factor=8.0, floor=0.2):
+                continue
+        elif not _stands_out_from_rings(ed, cx, cy, r, coverage):
             continue
         # Centre must stay near the frame for full circles.
         if mode != "partial" and not (-0.2 * r <= cx <= ed.width + 0.2 * r
@@ -1208,6 +1460,10 @@ def _ellipse_overlap(first, second):
     return float((a & b).sum()) / float((a | b).sum() + _EPS)
 
 
+# Share of the outline (in angle) that must lie on edges for a full ellipse.
+_ELLIPSE_MIN_COVER = 0.6
+
+
 def detect_ellipses(ed, partial=False, cfg=None):
     """Ellipses fitted to edge pixels and verified around the whole outline.
 
@@ -1218,9 +1474,9 @@ def detect_ellipses(ed, partial=False, cfg=None):
     d = ed.dimension
     if ed.count < 20:
         return []
-    min_axis = max(3.0, _get(cfg, "min_axis_pct", 2.0) / 100.0 * d)
+    min_axis = max(3.0, _get(cfg, "min_axis_pct", 3.0) / 100.0 * d)
     min_support = _get(cfg, "min_support_pct", 40.0 if partial else 60.0) / 100.0
-    min_cover = 0.2 if partial else 0.5
+    min_cover = 0.2 if partial else _ELLIPSE_MIN_COVER
     max_ellipses = int(_get(cfg, "max_ellipses", 40))
     tol = max(1.6, 0.006 * d)
     candidates = []
@@ -1296,7 +1552,6 @@ def _classify(contour, tolerance=0.02):
     hull = cv2.convexHull(contour)
     hull_area = cv2.contourArea(hull)
     solidity = area / (hull_area + _EPS)
-    circularity = 4 * math.pi * area / (perimeter * perimeter)
     poly = None
     for eps in (tolerance, 1.5 * tolerance, 2.25 * tolerance):
         poly = cv2.approxPolyDP(contour, eps * perimeter, True)
@@ -1366,17 +1621,37 @@ def detect_shapes(ed, cfg=None):
         if classified is None:
             continue
         label, polygon = classified
-        # Verify the outline lies on real edges.
-        sample = polygon if len(polygon) >= 3 else contour.reshape(-1, 2)
+        # Verify the outline lies on real edges: the closing step above can join
+        # unrelated edges into a closed loop, which is not an outline.
+        if _outline_support(ed, contour) < _SHAPE_MIN_SUPPORT:
+            continue
         x, y, w, h = cv2.boundingRect(contour)
         candidates.append((area, label, polygon, (x, y, x + w, y + h)))
     candidates.sort(key=lambda c: -c[0])
     kept = []
     for area, label, polygon, box in candidates:
-        if any(_iou(box, k[2]) > 0.8 for k in kept):
+        # one object gives one shape: a box that (almost) repeats a kept one, or a
+        # nested outline of the same kind that fills most of it, is the same object
+        if any(_iou(box, k[2]) > (0.6 if label == k[0] else 0.8) for k in kept):
             continue
         kept.append((label, polygon, box))
     return kept[:max_shapes]
+
+
+# Share of a shape's outline that must lie on edge pixels.
+_SHAPE_MIN_SUPPORT = 0.7
+
+
+def _outline_support(ed, contour):
+    """Share of the contour that lies on real edge pixels."""
+    points = np.asarray(contour, dtype=np.float64).reshape(-1, 2)
+    if len(points) > 600:
+        points = points[np.linspace(0, len(points) - 1, 600).astype(int)]
+    dist, _ = ed.nearest()
+    xs = np.clip(np.rint(points[:, 0]).astype(int), 0, ed.width - 1)
+    ys = np.clip(np.rint(points[:, 1]).astype(int), 0, ed.height - 1)
+    on_edge = dist[ys, xs] <= max(2.0, 0.004 * ed.dimension)
+    return float(on_edge.mean())
 
 
 def refine_round_shapes(shapes, circles, ellipses):
@@ -1440,6 +1715,31 @@ def drop_lines_on_circles(lines, circles, tolerance=3.5):
         # a line shorter than the diameter that hugs the rim is a rim artefact
         length = np.hypot(lines[:, 2] - lines[:, 0], lines[:, 3] - lines[:, 1])
         keep &= ~(chord & (length <= 2.05 * r))
+    return lines[keep]
+
+
+def drop_lines_on_rims(ed, lines, circles, max_fraction=0.5):
+    """Remove line pieces whose edge pixels mostly lie on a circle rim.
+
+    A chord of a thick ring does not touch the rim at both ends, so the
+    end-point test of drop_lines_on_circles misses it. A real line only
+    crosses a rim, so a small share of its edge pixels lies on one.
+    """
+    lines = np.asarray(lines, dtype=np.float64).reshape(-1, 4)
+    circles = np.asarray(circles, dtype=np.float64).reshape(-1, 3)
+    if not len(lines) or not len(circles) or ed.count == 0:
+        return lines
+    band = max(4.0, 0.6 * _stroke_width(ed))
+    rim = np.min([np.abs(np.hypot(ed.xs - cx, ed.ys - cy) - r) for cx, cy, r in circles], axis=0)
+    keep = np.ones(len(lines), dtype=bool)
+    for i, (x1, y1, x2, y2) in enumerate(lines):
+        length = math.hypot(x2 - x1, y2 - y1) + _EPS
+        ux, uy = (x2 - x1) / length, (y2 - y1) / length
+        along = (ed.xs - x1) * ux + (ed.ys - y1) * uy
+        across = -(ed.xs - x1) * uy + (ed.ys - y1) * ux
+        near = (along >= 0) & (along <= length) & (np.abs(across) <= band / 0.6 / 2 + 4.0)
+        if int(near.sum()) >= 10 and float((rim[near] <= max(6.0, band)).mean()) > max_fraction:
+            keep[i] = False
     return lines[keep]
 
 

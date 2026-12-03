@@ -28,6 +28,9 @@ SHAPE_COLOR = (255, 160, 0)
 CLASS_IDS = {"line": 0, "circle": 1, "ellipse": 2}
 SHAPE_CLASS_ID = 3
 
+# Largest median angle (degrees) between a detected line and its own edge directions.
+LINE_ANGLE_DEV_DEG = 5.0
+
 TASKS = ("LineDetection", "CircleDetection", "NoiseDetection", "BrokenDetection",
          "PartialEdgeDetection", "EllipseDetection", "ShapeDetection")
 
@@ -209,8 +212,27 @@ class HoughTransform(Capsule):
             solid = vision_ops.detect_circles(ed, "full")
             # Partial edges reuse the broken-line gap rules (fixed: they are part of
             # what makes an edge "partial", not a user preference).
-            line_cfg = cfg if task != "PartialEdgeDetection" else dict(
-                cfg, min_dash_fill_pct=22.0, max_gap_pct=40.0)
+            line_cfg = cfg
+            if task in ("LineDetection", "NoiseDetection"):
+                # Edge pixels of a real line all point the same way; in texture
+                # (leaves, tyre treads) lines only line up by chance and scatter.
+                line_cfg = dict(cfg, max_angle_dev_deg=LINE_ANGLE_DEV_DEG)
+            elif task == "PartialEdgeDetection":
+                # A long hidden stretch is believable on a clean drawing (few edges,
+                # 40 % of the frame may be bridged). In a textured frame random
+                # edges line up by chance, so both the bridge and the allowed
+                # emptiness shrink as the edge map gets denser.
+                density = ed.count / float(ed.width * ed.height)
+                busy = min(1.0, max(0.0, (density - 0.015) / 0.025))
+                line_cfg = dict(cfg, min_dash_fill_pct=22.0 + 23.0 * busy,
+                                # gaps nothing hides: at most 12.5 %; a stretch that
+                                # is hidden may be longer (less so in a busy image)
+                                max_gap_pct=12.5,
+                                occluded_max_gap_pct=40.0 - 28.0 * busy,
+                                # Edge pixels of a real line all point the same way
+                                # (within a few degrees); texture scatters. A stretch
+                                # is only skipped when something hides it.
+                                max_angle_dev_deg=5.0, occluded_gaps_only=1.0)
             lines = vision_ops.detect_lines(ed.without_circles(solid), broken=broken, cfg=line_cfg)
             circles = solid
             if task in ("BrokenDetection", "PartialEdgeDetection"):
@@ -219,6 +241,7 @@ class HoughTransform(Capsule):
                 # Chords of dashed rims / arcs are not lines; circles that merely
                 # trace a straight line are not circles.
                 lines = vision_ops.drop_lines_on_circles(lines, extra)
+                lines = vision_ops.drop_lines_on_rims(ed, lines, vision_ops.merge_circles(solid, extra))
                 extra = vision_ops.drop_circles_on_lines(ed, extra, lines)
                 circles = vision_ops.merge_circles(solid, extra)
             if task == "LineDetection":

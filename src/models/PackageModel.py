@@ -273,7 +273,7 @@ class MinAxisPct(Config):
     """
 
     name: Literal["minAxisPct"] = "minAxisPct"
-    value: float = Field(default=2.0, ge=0.5, le=50)
+    value: float = Field(default=3.0, ge=0.5, le=50)
     type: Literal["number"] = "number"
     field: Literal["textInput"] = "textInput"
 
@@ -404,36 +404,68 @@ class NoiseDetectionConfigs(Configs):
     )
 
 
+class BrokenMinLineLengthPct(MinLineLengthPct):
+    """Broken Detection default (10 %). The Suite builds a node's fields from the
+    parameter class itself, so an executor-specific default must live here."""
+
+    value: float = Field(default=10.0, ge=1, le=100)
+
+
+class BrokenMaxGapPct(MaxGapPct):
+    """Broken Detection default (30 %), see BrokenMinLineLengthPct."""
+
+    value: float = Field(default=30.0, ge=0.1, le=100)
+
+
+class BrokenMinSupportPct(MinSupportPct):
+    """Broken Detection default (40 %), see BrokenMinLineLengthPct."""
+
+    value: float = Field(default=40.0, ge=5, le=100)
+
+
 class BrokenDetectionConfigs(Configs):
     edgeSensitivityPct: EdgeSensitivity = Field(
         default_factory=lambda: EdgeSensitivity(value=100.0)
     )
-    minLineLengthPct: MinLineLengthPct = Field(
-        default_factory=lambda: MinLineLengthPct(value=10.0)
+    minLineLengthPct: BrokenMinLineLengthPct = Field(
+        default_factory=lambda: BrokenMinLineLengthPct()
     )
-    maxGapPct: MaxGapPct = Field(
-        default_factory=lambda: MaxGapPct(value=30.0)
+    maxGapPct: BrokenMaxGapPct = Field(
+        default_factory=lambda: BrokenMaxGapPct()
     )
     minDashFillPct: MinDashFillPct = Field(
         default_factory=lambda: MinDashFillPct(value=22.0)
     )
-    minSupportPct: MinSupportPct = Field(
-        default_factory=lambda: MinSupportPct(value=40.0)
+    minSupportPct: BrokenMinSupportPct = Field(
+        default_factory=lambda: BrokenMinSupportPct()
     )
+
+
+class PartialMinLineLengthPct(MinLineLengthPct):
+    """Partial Edge Detection default (10 %). The Suite builds a node's fields from the
+    parameter class itself, so an executor-specific default must live here."""
+
+    value: float = Field(default=10.0, ge=1, le=100)
+
+
+class PartialMinSupportPct(MinSupportPct):
+    """Partial Edge Detection default (35 %), see PartialMinLineLengthPct."""
+
+    value: float = Field(default=35.0, ge=5, le=100)
 
 
 class PartialEdgeDetectionConfigs(Configs):
     edgeSensitivityPct: EdgeSensitivity = Field(
         default_factory=lambda: EdgeSensitivity(value=100.0)
     )
-    minLineLengthPct: MinLineLengthPct = Field(
-        default_factory=lambda: MinLineLengthPct(value=10.0)
+    minLineLengthPct: PartialMinLineLengthPct = Field(
+        default_factory=lambda: PartialMinLineLengthPct()
     )
     minArcCoveragePct: MinArcCoveragePct = Field(
         default_factory=lambda: MinArcCoveragePct(value=25.0)
     )
-    minSupportPct: MinSupportPct = Field(
-        default_factory=lambda: MinSupportPct(value=15.0)
+    minSupportPct: PartialMinSupportPct = Field(
+        default_factory=lambda: PartialMinSupportPct()
     )
 
 
@@ -445,7 +477,7 @@ class EllipseDetectionConfigs(Configs):
         default_factory=lambda: MinSupportPct(value=60.0)
     )
     minAxisPct: MinAxisPct = Field(
-        default_factory=lambda: MinAxisPct(value=2.0)
+        default_factory=lambda: MinAxisPct(value=3.0)
     )
     maxEllipses: MaxEllipses = Field(
         default_factory=lambda: MaxEllipses(value=40)
@@ -720,7 +752,7 @@ class EllipseDetectionExecutor(Config):
 
 class ShapeDetectionExecutor(Config):
     """
-    Finds closed shapes and names them: triangle, square, rectangle, pentagon, hexagon, octagon, circle or ellipse.
+    Finds closed shapes and names them: triangle, square, rectangle, quadrilateral (any other four-sided shape), pentagon, hexagon, heptagon, octagon, circle or ellipse.
     """
 
     name: Literal["ShapeDetection"] = "ShapeDetection"
