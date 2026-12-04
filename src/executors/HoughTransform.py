@@ -208,7 +208,9 @@ class HoughTransform(Capsule):
                 lines = np.vstack((np.asarray(lines).reshape(-1, 4), solid_lines))
             # The two sides of one strip (a mortar joint) are one line, and the
             # edge of the picture itself is not a line.
-            lines = vision_ops.merge_close_parallel(lines, 0.025 * ed.dimension)
+            # (A line that crosses a longer one at a few degrees and stays within
+            # a strip's width of it is the same strip found twice.)
+            lines = vision_ops.merge_close_parallel(lines, 0.03 * ed.dimension, angle_tolerance_deg=10.0)
             lines = np.rint(lines).astype(np.int32)
             lines = vision_ops.drop_border_lines(lines, ed.width, ed.height, max(3.0, 0.01 * ed.dimension))
         elif task in ("LineDetection", "NoiseDetection", "PartialEdgeDetection"):
