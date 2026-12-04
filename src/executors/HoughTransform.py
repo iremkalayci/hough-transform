@@ -228,7 +228,7 @@ class HoughTransform(Capsule):
                                 # gaps nothing hides: at most 12.5 %; a stretch that
                                 # is hidden may be longer (less so in a busy image)
                                 max_gap_pct=12.5,
-                                occluded_max_gap_pct=40.0 - 28.0 * busy,
+                                occluded_max_gap_pct=40.0 - 36.0 * busy,
                                 # Edge pixels of a real line all point the same way
                                 # (within a few degrees); texture scatters. A stretch
                                 # is only skipped when something hides it.

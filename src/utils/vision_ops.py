@@ -717,6 +717,62 @@ def _gap_is_occluded(ed, p, q, direction, stroke):
     return False
 
 
+def _faint_continuation(ed, p, q, direction, band=3.0, scale=0.75, need=0.8):
+    """Does a faint edge, facing the same way, run on along the stretch from ``p`` to ``q``?
+
+    The edge map keeps only edges above a threshold, so a groove or a road edge
+    whose contrast dips for a while leaves a hole in it. The gradient there is
+    still weak but present, line-like and aligned; in texture it is not.
+    """
+    vx, vy = direction
+    nx, ny = -vy, vx
+    length = math.hypot(q[0] - p[0], q[1] - p[1])
+    if length < 2.0:
+        return True
+    ts = np.arange(0.0, length, 1.0)[:, None]
+    ds = np.arange(-band, band + 1.0)[None, :]
+    xs = np.rint(p[0] + vx * ts + nx * ds).astype(int)
+    ys = np.rint(p[1] + vy * ts + ny * ds).astype(int)
+    inside = (xs >= 0) & (xs < ed.width) & (ys >= 0) & (ys < ed.height)
+    xs, ys = np.clip(xs, 0, ed.width - 1), np.clip(ys, 0, ed.height - 1)
+    gx, gy = ed.gx[ys, xs], ed.gy[ys, xs]
+    magnitude = np.hypot(gx, gy) + _EPS
+    aligned = (np.abs(gx * nx + gy * ny) / magnitude >= 0.94) & (magnitude >= scale * ed.low) & inside
+    return float(aligned.any(axis=1).mean()) >= need
+
+
+def _extend_segments(ed, segments, band, gap):
+    """Lengthen each segment at both ends while edges keep following its direction.
+
+    A real line is rarely perfectly straight: a groove or a road edge drifts a
+    few pixels over its length and leaves the narrow band used to find it. The
+    ends are therefore grown along edge pixels that lie in a somewhat wider band,
+    face the same way, and continue without a break longer than ``gap``.
+    """
+    grown = []
+    for x1, y1, x2, y2 in np.asarray(segments, dtype=np.float64).reshape(-1, 4):
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length < 1.0:
+            grown.append((x1, y1, x2, y2))
+            continue
+        ux, uy = (x2 - x1) / length, (y2 - y1) / length
+        nx, ny = -uy, ux
+        across = (ed.xs - x1) * nx + (ed.ys - y1) * ny
+        follows = (np.abs(across) <= band) & (np.abs(ed.ux * nx + ed.uy * ny) >= 0.94)
+        along = ((ed.xs[follows] - x1) * ux + (ed.ys[follows] - y1) * uy)
+        low, high = 0.0, length
+        for position in np.sort(along[along > length]):
+            if position - high > gap:
+                break
+            high = max(high, position)
+        for position in np.sort(along[along < 0.0])[::-1]:
+            if low - position > gap:
+                break
+            low = min(low, position)
+        grown.append((x1 + ux * low, y1 + uy * low, x1 + ux * high, y1 + uy * high))
+    return np.asarray(grown, dtype=np.float64).reshape(-1, 4)
+
+
 def detect_lines(ed, broken=False, cfg=None):
     """Detect straight lines.
 
@@ -748,6 +804,13 @@ def detect_lines(ed, broken=False, cfg=None):
     small_gap = max(3.0 * stroke, 0.015 * d, 8.0)
     # A stretch that something hides may be longer than an ordinary gap.
     hidden_gap = max(max_gap, _get(cfg, "occluded_max_gap_pct", 0.0) / 100.0 * d)
+    # The length limit is for the finished line: a long line is often found in
+    # shorter pieces, which only reach that length once they are merged.
+    piece_length = min_length if occluded_only else max(6.0, 0.7 * min_length)
+    # A faint edge may carry a line on across a longer stretch than a plain gap.
+    # Partial edges decide what may be skipped by what hides it (occluded_only), so
+    # for them a faint stretch is not enough.
+    faint_limit = 0.0 if occluded_only else 0.45 * d
     dash_gap = 3.5
     min_dash = 4.0
     lsd = ed.lsd_mask()
@@ -793,29 +856,34 @@ def detect_lines(ed, broken=False, cfg=None):
 
         # Chains: dashes separated by no more than ``max_gap``.
         chain = [dashes[0]]
+        faint = []                      # stretches of this chain bridged by a faint edge
         chains = []
         t0 = x0 * vx + y0 * vy
         for dash in dashes[1:]:
             gap = dash[0] - chain[-1][1]
+            p_end = (x0 + (chain[-1][1] - t0) * vx, y0 + (chain[-1][1] - t0) * vy)
+            q_start = (x0 + (dash[0] - t0) * vx, y0 + (dash[0] - t0) * vy)
             bridge = gap <= (hidden_gap if occluded_only else max_gap)
             if bridge and occluded_only and gap > small_gap:
                 # a long stretch may only be skipped if something hides it
-                p_end = (x0 + (chain[-1][1] - t0) * vx, y0 + (chain[-1][1] - t0) * vy)
-                q_start = (x0 + (dash[0] - t0) * vx, y0 + (dash[0] - t0) * vy)
                 bridge = _gap_is_occluded(ed, p_end, q_start, (vx, vy), stroke)
-            if bridge:
+            faint_bridge = (not bridge and gap <= faint_limit
+                            and _faint_continuation(ed, p_end, q_start, (vx, vy)))
+            if bridge or faint_bridge:
+                if faint_bridge:
+                    faint.append((chain[-1][1], dash[0]))
                 chain.append(dash)
             else:
-                chains.append(chain)
-                chain = [dash]
-        chains.append(chain)
+                chains.append((chain, faint))
+                chain, faint = [dash], []
+        chains.append((chain, faint))
 
-        for chain in chains:
+        for chain, faint in chains:
             start, end = chain[0][0], chain[-1][1]
             span = end - start
-            if span < min_length:
+            if span < piece_length:
                 continue
-            covered = sum(item[1] - item[0] for item in chain)
+            covered = sum(item[1] - item[0] for item in chain) + sum(b - a for a, b in faint)
             if covered / span < min_duty:
                 continue
             if max_angle_dev < 90.0:
@@ -832,6 +900,10 @@ def detect_lines(ed, broken=False, cfg=None):
             sx = np.rint(np.linspace(p1[0], p2[0], steps)).astype(int)
             sy = np.rint(np.linspace(p1[1], p2[1], steps)).astype(int)
             okp = (sx >= 0) & (sx < ed.width) & (sy >= 0) & (sy < ed.height)
+            if faint:                   # LSD does not see faint stretches; judge the rest
+                along = np.linspace(start, end, steps)
+                for a, b in faint:
+                    okp &= ~((along >= a) & (along <= b))
             if okp.sum() < 2 or (lsd[sy[okp], sx[okp]] > 0).mean() < lsd_need:
                 continue
             segments.append((p1[0], p1[1], p2[0], p2[1]))
@@ -839,6 +911,8 @@ def detect_lines(ed, broken=False, cfg=None):
 
     if not segments:
         return np.empty((0, 4), dtype=np.int32)
+    if not occluded_only:      # a partial edge is cut to what is seen; its arcs would be mistaken for chords
+        segments = _extend_segments(ed, segments, band=max(3.5, 1.5 * stroke), gap=small_gap)
     merged = merge_segments(
         np.asarray(segments, dtype=np.float64),
         # when only hidden stretches may be skipped, the chains already decided that;
@@ -849,6 +923,7 @@ def detect_lines(ed, broken=False, cfg=None):
     )
     # a strip (road marking, tape, bar) is one line, however wide it is drawn
     merged = _merge_stroke_edges(ed, merged, max(0.035 * d, 2.2 * stroke))
+    merged = merged[np.hypot(merged[:, 2] - merged[:, 0], merged[:, 3] - merged[:, 1]) >= min_length]
     merged = merged[:max_lines]
     merged[:, (0, 2)] = np.clip(merged[:, (0, 2)], 0, ed.width - 1)
     merged[:, (1, 3)] = np.clip(merged[:, (1, 3)], 0, ed.height - 1)
@@ -1271,7 +1346,9 @@ def detect_circles(ed, mode="full", cfg=None, fast=False):
     arc_default = {"full": 0.40, "broken": 0.12, "partial": 0.25}[mode]
     limits = dict(ratio=ratio, coverage=coverage, arc=min(arc_default, coverage), min_px=18)
     d = ed.dimension
-    min_r = max(2.0, _get(cfg, "min_radius_pct", 1.5) / 100.0 * d)
+    # A short arc of a tiny circle is just a curved bit of texture, so partial arcs
+    # need a larger radius unless the user asks for small ones.
+    min_r = max(2.0, _get(cfg, "min_radius_pct", 4.5 if mode == "partial" else 1.5) / 100.0 * d)
     max_r = _get(cfg, "max_radius_pct", 50.0) / 100.0 * d
     max_circles = int(_get(cfg, "max_circles", 60))
     accepted = []
@@ -1474,7 +1551,7 @@ def detect_ellipses(ed, partial=False, cfg=None):
     d = ed.dimension
     if ed.count < 20:
         return []
-    min_axis = max(3.0, _get(cfg, "min_axis_pct", 3.0) / 100.0 * d)
+    min_axis = max(3.0, _get(cfg, "min_axis_pct", 5.0) / 100.0 * d)
     min_support = _get(cfg, "min_support_pct", 40.0 if partial else 60.0) / 100.0
     min_cover = 0.2 if partial else _ELLIPSE_MIN_COVER
     max_ellipses = int(_get(cfg, "max_ellipses", 40))

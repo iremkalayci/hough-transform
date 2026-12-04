@@ -273,7 +273,7 @@ class MinAxisPct(Config):
     """
 
     name: Literal["minAxisPct"] = "minAxisPct"
-    value: float = Field(default=3.0, ge=0.5, le=50)
+    value: float = Field(default=5.0, ge=0.5, le=50)
     type: Literal["number"] = "number"
     field: Literal["textInput"] = "textInput"
 
@@ -477,7 +477,7 @@ class EllipseDetectionConfigs(Configs):
         default_factory=lambda: MinSupportPct(value=60.0)
     )
     minAxisPct: MinAxisPct = Field(
-        default_factory=lambda: MinAxisPct(value=3.0)
+        default_factory=lambda: MinAxisPct(value=5.0)
     )
     maxEllipses: MaxEllipses = Field(
         default_factory=lambda: MaxEllipses(value=40)
