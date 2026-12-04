@@ -661,6 +661,65 @@ def _merge_stroke_edges(ed, lines, max_separation):
     return np.asarray(items, dtype=np.float64).reshape(-1, 4)
 
 
+def merge_close_parallel(lines, max_separation, angle_tolerance_deg=3.0, min_overlap=0.4):
+    """Merge lines that run almost on top of each other into one line.
+
+    Two lines of the same direction that are closer than ``max_separation`` and
+    overlap along most of the shorter one describe the same strip: the two
+    sides of a mortar joint, or a thick stroke found twice. They become one line
+    through their length-weighted centre that covers both extents.
+    """
+    items = [tuple(float(v) for v in seg) for seg in np.asarray(lines, dtype=np.float64).reshape(-1, 4)]
+    if len(items) < 2:
+        return np.asarray(items, dtype=np.float64).reshape(-1, 4)
+    cos_tol = math.cos(math.radians(angle_tolerance_deg))
+
+    def geometry(seg):
+        length = math.hypot(seg[2] - seg[0], seg[3] - seg[1]) + _EPS
+        return (seg[2] - seg[0]) / length, (seg[3] - seg[1]) / length, length
+
+    changed = True
+    while changed:
+        changed = False
+        order = sorted(range(len(items)), key=lambda k: -geometry(items[k])[2])
+        for rank, i in enumerate(order):
+            ux, uy, length_i = geometry(items[i])
+            nx, ny = -uy, ux
+            x0, y0 = items[i][0], items[i][1]
+            for j in order[rank + 1:]:
+                seg = items[j]
+                ax, ay, length_j = geometry(seg)
+                if abs(ax * ux + ay * uy) < cos_tol:
+                    continue
+                off = [(seg[0] - x0) * nx + (seg[1] - y0) * ny, (seg[2] - x0) * nx + (seg[3] - y0) * ny]
+                if max(abs(off[0]), abs(off[1])) > max_separation:
+                    continue
+                t = [(seg[0] - x0) * ux + (seg[1] - y0) * uy, (seg[2] - x0) * ux + (seg[3] - y0) * uy]
+                if min(length_i, max(t)) - max(0.0, min(t)) < min_overlap * length_j:
+                    continue
+                centre = 0.5 * (off[0] + off[1]) * length_j / (length_i + length_j)
+                lo, hi = min(0.0, min(t)), max(length_i, max(t))
+                merged = (x0 + ux * lo + nx * centre, y0 + uy * lo + ny * centre,
+                          x0 + ux * hi + nx * centre, y0 + uy * hi + ny * centre)
+                items = [item for k, item in enumerate(items) if k not in (i, j)] + [merged]
+                changed = True
+                break
+            if changed:
+                break
+    return np.asarray(items, dtype=np.float64).reshape(-1, 4)
+
+
+def drop_border_lines(lines, width, height, tolerance):
+    """Remove lines that only trace the edge of the image itself."""
+    lines = np.asarray(lines).reshape(-1, 4)
+    if not len(lines):
+        return lines
+    x1, y1, x2, y2 = lines.T
+    on_edge = ((np.maximum(x1, x2) <= tolerance) | (np.minimum(x1, x2) >= width - 1 - tolerance)
+               | (np.maximum(y1, y2) <= tolerance) | (np.minimum(y1, y2) >= height - 1 - tolerance))
+    return lines[~on_edge]
+
+
 def _side_level(ed, p, direction, along, offset, width):
     """Median brightness of the band beside the line between two distances along it."""
     vx, vy = direction

@@ -206,6 +206,11 @@ class HoughTransform(Capsule):
             solid_lines = vision_ops.detect_lines(rest, broken=False, cfg=cfg)
             if len(solid_lines):
                 lines = np.vstack((np.asarray(lines).reshape(-1, 4), solid_lines))
+            # The two sides of one strip (a mortar joint) are one line, and the
+            # edge of the picture itself is not a line.
+            lines = vision_ops.merge_close_parallel(lines, 0.025 * ed.dimension)
+            lines = np.rint(lines).astype(np.int32)
+            lines = vision_ops.drop_border_lines(lines, ed.width, ed.height, max(3.0, 0.01 * ed.dimension))
         elif task in ("LineDetection", "NoiseDetection", "PartialEdgeDetection"):
             broken = task in ("BrokenDetection", "PartialEdgeDetection")
             # Explain away clear circles first, so rim chords are not reported as lines.
