@@ -241,6 +241,13 @@ class HoughTransform(Capsule):
                                 # is only skipped when something hides it.
                                 max_angle_dev_deg=5.0, occluded_gaps_only=1.0)
             lines = vision_ops.detect_lines(ed.without_circles(solid), broken=broken, cfg=line_cfg)
+            if task in ("LineDetection", "NoiseDetection") and len(lines):
+                # Both sides of one strip (a mortar joint, a thick stroke) are one
+                # line, and a line that crosses a longer one at a few degrees within
+                # a strip's width of it is the same strip found twice.
+                lines = vision_ops.merge_close_parallel(
+                    lines, 0.03 * ed.dimension, angle_tolerance_deg=10.0, min_overlap=0.25)
+                lines = np.rint(lines).astype(np.int32)
             circles = solid
             if task in ("BrokenDetection", "PartialEdgeDetection"):
                 mode = "broken" if task == "BrokenDetection" else "partial"
